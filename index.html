@@ -1,0 +1,735 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>不動産投資ポートフォリオシミュレーター</title>
+  <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <script src="https://unpkg.com/recharts@2.5.0/dist/Recharts.js"></script>
+  <script>
+    // Tailwind警告を抑制
+    const originalWarn = console.warn;
+    console.warn = function(...args) {
+      if (args[0]?.includes?.('cdn.tailwindcss.com')) return;
+      originalWarn.apply(console, args);
+    };
+  </script>
+  <script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body>
+  <div id="root"></div>
+  <script type="text/babel">
+import { useState, useEffect, useCallback } from "react";
+import { LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer } from "recharts";
+
+// ─── ユーティリティ ────────────────────────────────────────────────────────────
+const formatCurrency = (v) =>
+  new Intl.NumberFormat("ja-JP", { style: "currency", currency: "JPY", maximumFractionDigits: 0 }).format(v);
+
+const formatM = (v) => `${(v / 10000).toFixed(0)}万`;
+
+const newPropertyTemplate = (name = "新規物件") => ({
+  id: Date.now().toString(),
+  name,
+  purchasePrice: 30000000,
+  loanAmount: 27000000,
+  loanTermYears: 35,
+  monthlyRent: 100000,
+  monthlyExpenses: 15000,
+  propertyTaxYearly: 100000,
+  initialCosts: 900000,
+  sellingFeeRate: 3.0,
+  purchaseDate: "2020-01-01",
+  interestRateHistory: [{ date: "2020-01-01", rate: 2.0 }],
+  graphMonths: 360,
+});
+
+// ─── 計算ロジック ─────────────────────────────────────────────────────────────
+const calcMonthlyPayment = (principal, annualRate, years) => {
+  const r = annualRate / 100 / 12;
+  const n = years * 12;
+  if (r === 0) return principal / n;
+  return (principal * (r * Math.pow(1 + r, n))) / (Math.pow(1 + r, n) - 1);
+};
+
+const getRateAt = (sortedHistory, date) => {
+  let rate = sortedHistory[0].rate;
+  for (const e of sortedHistory) {
+    if (new Date(e.date) <= date) rate = e.rate;
+    else break;
+  }
+  return rate;
+};
+
+const calcResults = (prop, currentDate, graphMonths) => {
+  const purchaseDate = new Date(prop.purchaseDate);
+  const current = new Date(currentDate);
+  const monthsElapsed = Math.max(
+    0,
+    (current.getFullYear() - purchaseDate.getFullYear()) * 12 +
+      (current.getMonth() - purchaseDate.getMonth())
+  );
+  const yearsElapsed = monthsElapsed / 12;
+  const totalMonths = prop.loanTermYears * 12;
+
+  const sorted = [...prop.interestRateHistory].sort(
+    (a, b) => new Date(a.date) - new Date(b.date)
+  );
+  const currentRate = getRateAt(sorted, current);
+
+  let balance = prop.loanAmount;
+  let totalLoanPayments = 0;
+  let totalInterestPaid = 0;
+
+  for (let m = 0; m < monthsElapsed; m++) {
+    const d = new Date(purchaseDate);
+    d.setMonth(d.getMonth() + m);
+    const rate = getRateAt(sorted, d);
+    const rem = totalMonths - m;
+    const payment = calcMonthlyPayment(balance, rate, rem / 12);
+    const interest = balance * (rate / 100 / 12);
+    const principal = payment - interest;
+    totalLoanPayments += payment;
+    totalInterestPaid += interest;
+    balance -= principal;
+  }
+  const remainingBalance = Math.max(0, balance);
+
+  const remMonths = totalMonths - monthsElapsed;
+  const currentMonthlyPayment =
+    remMonths > 0 ? calcMonthlyPayment(remainingBalance, currentRate, remMonths / 12) : 0;
+
+  const totalMonthlyCashFlow =
+    (prop.monthlyRent - prop.monthlyExpenses) * monthsElapsed - totalLoanPayments;
+  const totalPropertyTax = prop.propertyTaxYearly * yearsElapsed;
+  const totalCashFlow = totalMonthlyCashFlow - totalPropertyTax;
+  const monthlyCashFlow = prop.monthlyRent - currentMonthlyPayment - prop.monthlyExpenses;
+
+  const cashDeficit = Math.max(0, -totalCashFlow);
+  const breakEvenBeforeFee = remainingBalance + cashDeficit + prop.initialCosts;
+  const breakEvenPrice = breakEvenBeforeFee / (1 - prop.sellingFeeRate / 100);
+
+  // グラフデータ（月単位）
+  const maxM = Math.min(graphMonths, totalMonths);
+  const interval = Math.max(1, Math.floor(maxM / 120));
+  const chartData = [];
+  let chartBalance = prop.loanAmount;
+  let chartLoanTotal = 0;
+  let prevM = 0;
+
+  for (let m = 0; m <= maxM; m += interval) {
+    for (let mm = prevM; mm < m; mm++) {
+      const d = new Date(purchaseDate);
+      d.setMonth(d.getMonth() + mm);
+      const rate = getRateAt(sorted, d);
+      const rem = totalMonths - mm;
+      const payment = calcMonthlyPayment(chartBalance, rate, rem / 12);
+      const interest = chartBalance * (rate / 100 / 12);
+      chartLoanTotal += payment;
+      chartBalance -= payment - interest;
+    }
+    prevM = m;
+
+    const yr = m / 12;
+    const cf =
+      (prop.monthlyRent - prop.monthlyExpenses) * m -
+      chartLoanTotal -
+      prop.propertyTaxYearly * yr;
+    const deficit = Math.max(0, -cf);
+    const be = Math.max(0, chartBalance) + deficit + prop.initialCosts;
+
+    const d = new Date(purchaseDate);
+    d.setMonth(d.getMonth() + m);
+    const rateAtM = getRateAt(sorted, d);
+
+    chartData.push({
+      month: m,
+      year: yr.toFixed(1),
+      remainingBalance: Math.round(Math.max(0, chartBalance)),
+      cumulativeCashFlow: Math.round(cf),
+      breakEvenPrice: Math.round(be),
+      interestRate: rateAtM,
+    });
+  }
+
+  return {
+    monthsElapsed,
+    yearsElapsed: yearsElapsed.toFixed(1),
+    monthlyPayment: currentMonthlyPayment,
+    currentRate,
+    remainingBalance,
+    totalLoanPayments,
+    totalInterestPaid,
+    monthlyCashFlow,
+    totalMonthlyCashFlow,
+    totalPropertyTax,
+    totalCashFlow,
+    breakEvenPrice,
+    chartData,
+  };
+};
+
+// ─── 削除確認モーダル ─────────────────────────────────────────────────────────
+const DeleteConfirmModal = ({ propertyName, onConfirm, onCancel }) => (
+  <div className="fixed inset-0 z-50 flex items-center justify-center">
+    <div className="absolute inset-0 bg-black opacity-60" onClick={onCancel} />
+    <div className="relative bg-white rounded-2xl shadow-2xl p-8 max-w-sm w-full mx-4">
+      <div className="text-center mb-6">
+        <div className="text-5xl mb-4">🗑️</div>
+        <h3 className="text-xl font-bold text-gray-800 mb-2">物件を削除しますか？</h3>
+        <p className="text-gray-500 text-sm">
+          「<span className="font-semibold text-gray-700">{propertyName}</span>」を削除します。<br />
+          この操作は取り消せません。
+        </p>
+      </div>
+      <div className="flex gap-3">
+        <button
+          onClick={onCancel}
+          className="flex-1 px-4 py-2.5 rounded-xl border border-gray-300 text-gray-700 font-medium hover:bg-gray-50 transition"
+        >
+          キャンセル
+        </button>
+        <button
+          onClick={onConfirm}
+          className="flex-1 px-4 py-2.5 rounded-xl bg-red-500 text-white font-medium hover:bg-red-600 transition"
+        >
+          削除する
+        </button>
+      </div>
+    </div>
+  </div>
+);
+
+// ─── 共通UIパーツ ─────────────────────────────────────────────────────────────
+const InputPanel = ({ title, children }) => (
+  <div className="bg-white rounded-lg shadow p-5">
+    <h2 className="font-bold text-gray-700 mb-4 border-b pb-2">{title}</h2>
+    <div className="space-y-3">{children}</div>
+  </div>
+);
+
+const Field = ({ label, value, onChange, step = 1 }) => (
+  <div>
+    <label className="block text-xs font-medium text-gray-600 mb-1">{label}</label>
+    <input
+      type="number"
+      step={step}
+      value={value}
+      onChange={(e) => onChange(e.target.value)}
+      className="w-full px-3 py-2 border border-gray-300 rounded-md text-sm"
+    />
+  </div>
+);
+
+const Row = ({ label, value, color = "text-gray-800" }) => (
+  <div className="flex justify-between">
+    <span className="text-gray-500">{label}</span>
+    <span className={`font-medium ${color}`}>{value}</span>
+  </div>
+);
+
+// ─── 物件カード ───────────────────────────────────────────────────────────────
+const PropertyCard = ({ property, result, onSelect, onDelete, isOnly }) => {
+  const cfColor = result.totalCashFlow >= 0 ? "text-emerald-400" : "text-red-400";
+  const mCfColor = result.monthlyCashFlow >= 0 ? "text-emerald-400" : "text-red-400";
+
+  return (
+    <div className="bg-slate-700 rounded-xl overflow-hidden hover:ring-2 hover:ring-blue-400 transition-all flex flex-col">
+      <div className="bg-slate-600 px-5 py-3 flex justify-between items-center">
+        <h3 className="font-bold text-white truncate">{property.name}</h3>
+        <div className="flex gap-2 ml-2 shrink-0">
+          <button
+            onClick={onSelect}
+            className="bg-blue-500 hover:bg-blue-400 text-white text-xs px-3 py-1 rounded-full transition"
+          >
+            詳細
+          </button>
+          <button
+            onClick={(e) => { e.stopPropagation(); onDelete(); }}
+            disabled={isOnly}
+            className={`text-white text-xs px-3 py-1 rounded-full transition ${
+              isOnly
+                ? "bg-slate-600 opacity-40 cursor-not-allowed"
+                : "bg-slate-500 hover:bg-red-500"
+            }`}
+            title={isOnly ? "物件は最低1件必要です" : "削除"}
+          >
+            削除
+          </button>
+        </div>
+      </div>
+
+      <div className="p-5 space-y-3 cursor-pointer flex-1" onClick={onSelect}>
+        <div className="flex justify-between text-sm">
+          <span className="text-slate-400">購入価格</span>
+          <span className="text-white font-medium">{formatM(property.purchasePrice)}</span>
+        </div>
+        <div className="flex justify-between text-sm">
+          <span className="text-slate-400">現在残債</span>
+          <span className="text-red-400 font-medium">{formatM(result.remainingBalance)}</span>
+        </div>
+        <div className="flex justify-between text-sm">
+          <span className="text-slate-400">経過期間</span>
+          <span className="text-white">{result.yearsElapsed}年</span>
+        </div>
+        <div className="flex justify-between text-sm">
+          <span className="text-slate-400">月次CF</span>
+          <span className={`font-medium ${mCfColor}`}>{formatCurrency(result.monthlyCashFlow)}</span>
+        </div>
+        <div className="flex justify-between text-sm">
+          <span className="text-slate-400">累積CF</span>
+          <span className={`font-medium ${cfColor}`}>{formatCurrency(result.totalCashFlow)}</span>
+        </div>
+        <div className="border-t border-slate-600 pt-3">
+          <div className="flex justify-between">
+            <span className="text-slate-400 text-sm">損益分岐点</span>
+            <span className="text-amber-400 font-bold">{formatM(result.breakEvenPrice)}</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+// ─── ダッシュボード ───────────────────────────────────────────────────────────
+const Dashboard = ({ properties, onSelect, onAdd, onDelete, currentDate, setCurrentDate }) => {
+  const [deleteTarget, setDeleteTarget] = useState(null);
+
+  const handleDeleteRequest = (id, name) => setDeleteTarget({ id, name });
+  const handleDeleteConfirm = () => {
+    onDelete(deleteTarget.id);
+    setDeleteTarget(null);
+  };
+
+  const summaries = properties.map((p) => ({
+    ...p,
+    result: calcResults(p, currentDate, 360),
+  }));
+
+  const totalBreakEven = summaries.reduce((s, p) => s + p.result.breakEvenPrice, 0);
+  const totalCF = summaries.reduce((s, p) => s + p.result.totalCashFlow, 0);
+  const totalBalance = summaries.reduce((s, p) => s + p.result.remainingBalance, 0);
+
+  return (
+    <div className="min-h-screen bg-gradient-to-br from-slate-900 to-slate-800 p-4 md:p-8">
+      {deleteTarget && (
+        <DeleteConfirmModal
+          propertyName={deleteTarget.name}
+          onConfirm={handleDeleteConfirm}
+          onCancel={() => setDeleteTarget(null)}
+        />
+      )}
+      <div className="max-w-6xl mx-auto">
+        <div className="flex flex-col md:flex-row md:items-center justify-between mb-8 gap-4">
+          <div>
+            <h1 className="text-3xl font-bold text-white">🏠 不動産投資ポートフォリオ</h1>
+            <p className="text-slate-400 mt-1 text-sm">複数物件の損益を一括管理</p>
+          </div>
+          <div className="flex items-center gap-3">
+            <label className="text-slate-400 text-sm">評価日:</label>
+            <input
+              type="date"
+              value={currentDate}
+              onChange={(e) => setCurrentDate(e.target.value)}
+              className="px-3 py-2 bg-slate-700 text-white rounded-lg border border-slate-600 text-sm"
+            />
+          </div>
+        </div>
+
+        {properties.length > 1 && (
+          <div className="grid grid-cols-3 gap-4 mb-8">
+            {[
+              { label: "合計残債", value: totalBalance, color: "text-red-400" },
+              { label: "合計損益分岐点", value: totalBreakEven, color: "text-amber-400" },
+              { label: "合計累積CF", value: totalCF, color: totalCF >= 0 ? "text-emerald-400" : "text-red-400" },
+            ].map((item) => (
+              <div key={item.label} className="bg-slate-700 rounded-xl p-4 text-center">
+                <div className="text-slate-400 text-xs mb-1">{item.label}</div>
+                <div className={`text-xl font-bold ${item.color}`}>{formatM(item.value)}</div>
+              </div>
+            ))}
+          </div>
+        )}
+
+        <div className="grid md:grid-cols-2 xl:grid-cols-3 gap-5 mb-6">
+          {summaries.map((p) => (
+            <PropertyCard
+              key={p.id}
+              property={p}
+              result={p.result}
+              onSelect={() => onSelect(p.id)}
+              onDelete={() => handleDeleteRequest(p.id, p.name)}
+              isOnly={properties.length === 1}
+            />
+          ))}
+
+          <button
+            onClick={onAdd}
+            className="flex flex-col items-center justify-center gap-3 bg-slate-700 border-2 border-dashed border-slate-500 rounded-xl p-8 text-slate-400 hover:border-blue-400 hover:text-blue-400 transition-all min-h-48"
+          >
+            <div className="text-5xl font-light">＋</div>
+            <div className="font-medium">物件を追加</div>
+          </button>
+        </div>
+
+        <p className="text-center text-slate-500 text-xs">
+          ※ 概算値です。実際の税金・諸費用は個別にご確認ください。
+        </p>
+      </div>
+    </div>
+  );
+};
+
+// ─── 物件詳細シミュレーター ───────────────────────────────────────────────────
+const PropertySimulator = ({ property, onUpdate, onBack, currentDate }) => {
+  const [prop, setProp] = useState(property);
+  const [showRateHistory, setShowRateHistory] = useState(false);
+  const [newRateDate, setNewRateDate] = useState("");
+  const [newRate, setNewRate] = useState("");
+  const [saved, setSaved] = useState(false);
+
+  const results = calcResults(prop, currentDate, prop.graphMonths);
+
+  const set = (field, value) =>
+    setProp((prev) => ({ ...prev, [field]: parseFloat(value) || 0 }));
+
+  const addRate = () => {
+    if (!newRateDate || !newRate) return;
+    const updated = [...prop.interestRateHistory, { date: newRateDate, rate: parseFloat(newRate) }]
+      .sort((a, b) => new Date(a.date) - new Date(b.date));
+    setProp((prev) => ({ ...prev, interestRateHistory: updated }));
+    setNewRateDate(""); setNewRate("");
+  };
+
+  const removeRate = (i) => {
+    if (prop.interestRateHistory.length <= 1) return;
+    setProp((prev) => ({
+      ...prev,
+      interestRateHistory: prev.interestRateHistory.filter((_, idx) => idx !== i),
+    }));
+  };
+
+  const handleSave = () => {
+    onUpdate(prop);
+    setSaved(true);
+    setTimeout(() => setSaved(false), 2000);
+  };
+
+  return (
+    <div className="min-h-screen bg-gradient-to-br from-blue-50 to-indigo-100 p-4 md:p-8">
+      <div className="max-w-6xl mx-auto">
+        {/* ヘッダー */}
+        <div className="flex items-center gap-3 mb-6 flex-wrap">
+          <button
+            onClick={onBack}
+            className="flex items-center gap-1 bg-white text-slate-700 px-4 py-2 rounded-lg shadow hover:shadow-md transition text-sm font-medium whitespace-nowrap"
+          >
+            ← 一覧に戻る
+          </button>
+          <input
+            value={prop.name}
+            onChange={(e) => setProp((prev) => ({ ...prev, name: e.target.value }))}
+            className="text-xl font-bold text-gray-800 bg-white border border-gray-300 rounded-lg px-3 py-2 flex-1 min-w-0"
+          />
+          <button
+            onClick={handleSave}
+            className={`px-5 py-2 rounded-lg text-white font-medium text-sm transition whitespace-nowrap ${
+              saved ? "bg-green-500" : "bg-blue-600 hover:bg-blue-700"
+            }`}
+          >
+            {saved ? "✓ 保存済み" : "保存"}
+          </button>
+        </div>
+
+        {/* 入力パネル */}
+        <div className="grid md:grid-cols-2 gap-6 mb-6">
+          <InputPanel title="物件情報">
+            <Field label="購入価格（円）" value={prop.purchasePrice} onChange={(v) => set("purchasePrice", v)} />
+            <Field label="借入金額（円）" value={prop.loanAmount} onChange={(v) => set("loanAmount", v)} />
+            <Field label="借入期間（年）" value={prop.loanTermYears} onChange={(v) => set("loanTermYears", v)} step={1} />
+            <Field label="初期費用（円）" value={prop.initialCosts} onChange={(v) => set("initialCosts", v)} />
+            <div>
+              <label className="block text-xs font-medium text-gray-600 mb-1">購入日</label>
+              <input
+                type="date"
+                value={prop.purchaseDate}
+                onChange={(e) => setProp((prev) => ({ ...prev, purchaseDate: e.target.value }))}
+                className="w-full px-3 py-2 border border-gray-300 rounded-md text-sm"
+              />
+            </div>
+          </InputPanel>
+
+          <InputPanel title="収支情報">
+            <Field label="月額家賃収入（円）" value={prop.monthlyRent} onChange={(v) => set("monthlyRent", v)} />
+            <Field label="月額経費（管理費・修繕積立等）" value={prop.monthlyExpenses} onChange={(v) => set("monthlyExpenses", v)} />
+            <Field label="年間固定資産税等（円）" value={prop.propertyTaxYearly} onChange={(v) => set("propertyTaxYearly", v)} />
+            <Field label="売却時手数料率（%）" value={prop.sellingFeeRate} onChange={(v) => set("sellingFeeRate", v)} step={0.1} />
+          </InputPanel>
+        </div>
+
+        {/* 金利変更履歴 */}
+        <div className="bg-white rounded-lg shadow p-5 mb-6">
+          <div className="flex justify-between items-center mb-3">
+            <h2 className="font-bold text-gray-700">金利変更履歴</h2>
+            <button
+              onClick={() => setShowRateHistory(!showRateHistory)}
+              className="text-blue-600 text-sm hover:underline"
+            >
+              {showRateHistory ? "閉じる ▲" : "編集する ▼"}
+            </button>
+          </div>
+
+          <div className="flex flex-wrap gap-2 mb-2">
+            {prop.interestRateHistory.map((e, i) => (
+              <span key={i} className="bg-blue-100 text-blue-800 text-xs px-3 py-1 rounded-full">
+                {e.date}：{e.rate}%
+              </span>
+            ))}
+          </div>
+
+          {showRateHistory && (
+            <div className="space-y-3 mt-4">
+              <div className="bg-gray-50 rounded-lg p-4 grid md:grid-cols-3 gap-3">
+                <div>
+                  <label className="text-xs font-medium text-gray-600 mb-1 block">変更日</label>
+                  <input type="date" value={newRateDate} onChange={(e) => setNewRateDate(e.target.value)}
+                    className="w-full px-2 py-1.5 border border-gray-300 rounded text-sm" />
+                </div>
+                <div>
+                  <label className="text-xs font-medium text-gray-600 mb-1 block">新金利（%）</label>
+                  <input type="number" step="0.01" value={newRate} onChange={(e) => setNewRate(e.target.value)}
+                    placeholder="例: 2.5" className="w-full px-2 py-1.5 border border-gray-300 rounded text-sm" />
+                </div>
+                <div className="flex items-end">
+                  <button onClick={addRate}
+                    className="w-full bg-green-600 text-white py-1.5 rounded hover:bg-green-700 text-sm transition">
+                    追加
+                  </button>
+                </div>
+              </div>
+
+              {prop.interestRateHistory.map((e, i) => (
+                <div key={i} className="flex justify-between items-center bg-gray-50 px-4 py-2 rounded">
+                  <span className="text-sm text-gray-700">{e.date} → <strong>{e.rate}%</strong></span>
+                  <button onClick={() => removeRate(i)} disabled={prop.interestRateHistory.length <= 1}
+                    className="text-red-500 text-xs hover:text-red-700 disabled:opacity-30">削除</button>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+
+        {/* 結果サマリー */}
+        <div className="bg-white rounded-lg shadow p-6 mb-6">
+          <h2 className="text-xl font-bold text-gray-800 mb-5 border-b pb-2">現在の状況</h2>
+
+          <div className="grid grid-cols-2 md:grid-cols-4 gap-4 mb-6">
+            {[
+              { label: "経過期間", value: `${results.yearsElapsed}年`, sub: `${results.monthsElapsed}ヶ月`, color: "text-blue-700", bg: "bg-blue-50" },
+              { label: "現在の金利", value: `${results.currentRate.toFixed(2)}%`, color: "text-green-700", bg: "bg-green-50" },
+              { label: "現在の月額返済", value: formatCurrency(results.monthlyPayment), color: "text-purple-700", bg: "bg-purple-50" },
+              { label: "月次CF", value: formatCurrency(results.monthlyCashFlow), color: results.monthlyCashFlow >= 0 ? "text-green-700" : "text-red-700", bg: results.monthlyCashFlow >= 0 ? "bg-green-50" : "bg-red-50" },
+            ].map((c) => (
+              <div key={c.label} className={`${c.bg} p-4 rounded-lg`}>
+                <div className="text-xs text-gray-500 mb-1">{c.label}</div>
+                <div className={`font-bold text-lg leading-tight ${c.color}`}>{c.value}</div>
+                {c.sub && <div className="text-xs text-gray-400 mt-0.5">{c.sub}</div>}
+              </div>
+            ))}
+          </div>
+
+          <div className="grid md:grid-cols-2 gap-6">
+            <div>
+              <h3 className="font-semibold text-gray-700 mb-3 text-sm">ローン状況</h3>
+              <div className="space-y-2 text-sm">
+                <Row label="現在の残債" value={formatCurrency(results.remainingBalance)} />
+                <Row label="累計返済額" value={formatCurrency(results.totalLoanPayments)} />
+                <Row label="累計支払利息" value={formatCurrency(results.totalInterestPaid)} color="text-red-600" />
+              </div>
+            </div>
+            <div>
+              <h3 className="font-semibold text-gray-700 mb-3 text-sm">累積収支</h3>
+              <div className="space-y-2 text-sm">
+                <Row label="累計月次CF" value={formatCurrency(results.totalMonthlyCashFlow)} color={results.totalMonthlyCashFlow >= 0 ? "text-green-600" : "text-red-600"} />
+                <Row label="累計固定資産税等" value={formatCurrency(-results.totalPropertyTax)} color="text-red-600" />
+                <div className="flex justify-between border-t pt-2">
+                  <span className="font-semibold text-gray-700">総累計CF</span>
+                  <span className={`font-bold text-base ${results.totalCashFlow >= 0 ? "text-green-600" : "text-red-600"}`}>
+                    {formatCurrency(results.totalCashFlow)}
+                  </span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* 損益分岐点 */}
+        <div className="bg-gradient-to-r from-orange-50 to-amber-50 border-2 border-orange-200 rounded-lg p-6 mb-6">
+          <h2 className="text-xl font-bold text-gray-800 mb-4">💰 損益分岐点（現時点で売却する場合）</h2>
+          <div className="bg-white rounded-lg p-6 flex flex-col md:flex-row gap-6">
+            <div className="text-center flex-1">
+              <div className="text-xs text-gray-500 mb-1">売却手数料込みの損益分岐点</div>
+              <div className="text-4xl font-bold text-orange-600">{formatCurrency(results.breakEvenPrice)}</div>
+              <div className="text-xs text-gray-400 mt-1">この価格で売ればトータル ±0</div>
+            </div>
+            <div className="flex-1 text-sm space-y-1.5">
+              <Row label="残債" value={formatCurrency(results.remainingBalance)} />
+              <Row label="初期費用（既払）" value={formatCurrency(prop.initialCosts)} />
+              {results.totalCashFlow < 0 && (
+                <Row label="累積CF赤字" value={formatCurrency(-results.totalCashFlow)} color="text-red-600" />
+              )}
+              <Row
+                label={`売却手数料（${prop.sellingFeeRate}%）`}
+                value={formatCurrency(results.breakEvenPrice * prop.sellingFeeRate / 100)}
+                color="text-red-600"
+              />
+            </div>
+          </div>
+        </div>
+
+        {/* グラフ */}
+        <div className="bg-white rounded-lg shadow p-6">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-4">
+            <h2 className="text-xl font-bold text-gray-700">推移グラフ</h2>
+            <div className="flex items-center gap-2">
+              <label className="text-sm text-gray-600">表示期間:</label>
+              <input
+                type="number"
+                value={prop.graphMonths}
+                onChange={(e) =>
+                  setProp((prev) => ({ ...prev, graphMonths: Math.max(12, parseInt(e.target.value) || 12) }))
+                }
+                className="w-20 px-2 py-1 border border-gray-300 rounded text-sm"
+                min="12"
+                max={prop.loanTermYears * 12}
+              />
+              <span className="text-sm text-gray-500">ヶ月（{(prop.graphMonths / 12).toFixed(1)}年）</span>
+            </div>
+          </div>
+
+          <ResponsiveContainer width="100%" height={380}>
+            <LineChart data={results.chartData}>
+              <CartesianGrid strokeDasharray="3 3" />
+              <XAxis dataKey="year" label={{ value: "経過年数", position: "insideBottom", offset: -5 }} />
+              <YAxis yAxisId="l" tickFormatter={formatM} label={{ value: "金額", angle: -90, position: "insideLeft" }} />
+              <YAxis yAxisId="r" orientation="right" domain={[0, "dataMax + 1"]} label={{ value: "金利(%)", angle: 90, position: "insideRight" }} />
+              <Tooltip
+                formatter={(v, name) =>
+                  name === "適用金利" ? [`${v.toFixed(2)}%`, name] : [formatCurrency(v), name]
+                }
+                labelFormatter={(l) => `${l}年後`}
+              />
+              <Legend />
+              <Line yAxisId="l" type="monotone" dataKey="remainingBalance" stroke="#ef4444" strokeWidth={2} name="ローン残債" dot={false} />
+              <Line yAxisId="l" type="monotone" dataKey="cumulativeCashFlow" stroke="#3b82f6" strokeWidth={2} name="累積キャッシュフロー" dot={false} />
+              <Line yAxisId="l" type="monotone" dataKey="breakEvenPrice" stroke="#f59e0b" strokeWidth={2} strokeDasharray="4 3" name="損益分岐点（手数料除く）" dot={false} />
+              <Line yAxisId="r" type="stepAfter" dataKey="interestRate" stroke="#10b981" strokeWidth={1.5} strokeDasharray="5 5" name="適用金利" dot={false} />
+            </LineChart>
+          </ResponsiveContainer>
+
+          <div className="mt-3 text-xs text-gray-500">
+            🟢 緑点線：適用金利（右軸）　🟡 オレンジ点線：損益分岐点（手数料除く）　🔴 赤：残債　🔵 青：累積CF
+          </div>
+        </div>
+
+        <p className="mt-6 text-center text-xs text-gray-400">
+          ※ このシミュレーターは概算値です。実際の税金計算や売却時の諸費用は個別にご確認ください。
+        </p>
+      </div>
+    </div>
+  );
+};
+
+// ─── ルートコンポーネント ─────────────────────────────────────────────────────
+export default function App() {
+  const [properties, setProperties] = useState([newPropertyTemplate("物件①")]);
+  const [selectedId, setSelectedId] = useState(null);
+  const [currentDate, setCurrentDate] = useState(new Date().toISOString().split("T")[0]);
+  const [loaded, setLoaded] = useState(false);
+
+  useEffect(() => {
+    (async () => {
+      try {
+        const res = await window.storage.get("portfolio-v2", false);
+        if (res?.value) {
+          const data = JSON.parse(res.value);
+          if (data.properties?.length) setProperties(data.properties);
+          if (data.currentDate) setCurrentDate(data.currentDate);
+        }
+      } catch {}
+      setLoaded(true);
+    })();
+  }, []);
+
+  const persist = useCallback(async (props, date) => {
+    try {
+      await window.storage.set("portfolio-v2", JSON.stringify({ properties: props, currentDate: date }), false);
+    } catch {}
+  }, []);
+
+  const updateProperty = (updated) => {
+    const next = properties.map((p) => (p.id === updated.id ? updated : p));
+    setProperties(next);
+    persist(next, currentDate);
+  };
+
+  const addProperty = () => {
+    const icons = "①②③④⑤⑥⑦⑧⑨⑩";
+    const name = `物件${icons[properties.length] ?? properties.length + 1}`;
+    const newProp = { ...newPropertyTemplate(name), id: Date.now().toString() };
+    const next = [...properties, newProp];
+    setProperties(next);
+    persist(next, currentDate);
+    setSelectedId(newProp.id);
+  };
+
+  const deleteProperty = (id) => {
+    if (properties.length === 1) return; // 最低1物件は残す（モーダル側で制御）
+    const next = properties.filter((p) => p.id !== id);
+    setProperties(next);
+    persist(next, currentDate);
+    if (selectedId === id) setSelectedId(null);
+  };
+
+  const handleDateChange = (d) => {
+    setCurrentDate(d);
+    persist(properties, d);
+  };
+
+  if (!loaded) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-slate-900 text-white text-lg">
+        読み込み中...
+      </div>
+    );
+  }
+
+  if (selectedId) {
+    const prop = properties.find((p) => p.id === selectedId);
+    if (!prop) { setSelectedId(null); return null; }
+    return (
+      <PropertySimulator
+        property={prop}
+        onUpdate={updateProperty}
+        onBack={() => setSelectedId(null)}
+        currentDate={currentDate}
+      />
+    );
+  }
+
+  return (
+    <Dashboard
+      properties={properties}
+      onSelect={setSelectedId}
+      onAdd={addProperty}
+      onDelete={deleteProperty}
+      currentDate={currentDate}
+      setCurrentDate={handleDateChange}
+    />
+  );
+}
+  </script>
+</body>
+</html>
